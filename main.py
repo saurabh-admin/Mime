@@ -5,7 +5,8 @@ import requests
 import os
 from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
-from aether_options_model import AetherOptionsTrader aether_trader = AetherOptionsTrader(account_size=100000)
+from aether_options_model import AetherOptionsTrader
+aether_trader = AetherOptionsTrader(account_size=100000)
 
 app = FastAPI(title="NEXUS AI Glitch Trader")
 
