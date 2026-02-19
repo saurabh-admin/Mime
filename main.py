@@ -5,8 +5,7 @@ import requests
 import os
 from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
-from aether_options_model import AetherOptionsTrader
-aether_trader = AetherOptionsTrader(account_size=100000)
+from aether_options_model import AetherOptionsTrader aether_trader = AetherOptionsTrader(account_size=100000)
 
 app = FastAPI(title="NEXUS AI Glitch Trader")
 
@@ -201,4 +200,17 @@ def aether_options():
         "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
         "nifty": nifty,
         "banknifty": bank
+    }
+
+# ====================== AETHER OPTIONS - COMPLETELY SEPARATE MODEL ======================
+@app.get("/aether-options")
+def aether_options():
+    """Dedicated endpoint for AetherTrader v2.3 - Naked Options only"""
+    nifty = aether_trader.generate_signal("NIFTY")
+    bank = aether_trader.generate_signal("BANKNIFTY")
+    return {
+        "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
+        "nifty": nifty,
+        "banknifty": bank,
+        "message": "AetherTrader v2.3 - Dedicated Naked Options Model (100% separate from core)"
     }
