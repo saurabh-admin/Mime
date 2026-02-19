@@ -5,6 +5,8 @@ import requests
 import os
 from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
+
+# ================== AETHER OPTIONS MODEL (100% SEPARATE) ==================
 from aether_options_model import AetherOptionsTrader
 aether_trader = AetherOptionsTrader(account_size=100000)
 
@@ -150,7 +152,7 @@ async def dashboard():
                             <td class="px-6 py-5 text-sm">{s['type']}</td>
                             <td class="px-6 py-5"><span class="px-4 py-1 rounded-full text-xs font-semibold">{s['severity']}</span></td>
                             <td class="px-6 py-5 font-semibold text-emerald-400">{s['action']}</td>
-                            <td class="px-6 py-5 text-right font-mono font-medium">{s['size']}</td>
+                            <td class="px-6 py-5 text-right font-mono">{s['size']}</td>
                             <td class="px-6 py-5 text-right font-mono text-emerald-400">{s['edge']}</td>
                             <td class="px-6 py-5 text-right font-mono">{s['close']}</td>
                             <td class="px-6 py-5 text-right font-bold text-lg">{s['score']}</td>
@@ -160,24 +162,20 @@ async def dashboard():
                     </tbody>
                 </table>
             </div>
-
-            <div class="text-center text-xs text-gray-500 mt-10">
-                NEXUS AI Glitch Trader • Phase 4 RL Active • Real Data • Beautiful Dashboard
-            </div>
         </div>
     </body>
     </html>
     """
     return html
 
-# Keep JSON API for compatibility
+# Keep JSON API
 @app.get("/signals")
 def get_signals():
     signals = get_live_signals()
     return {
         "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
         "signals": signals,
-        "message": "✅ Real Data + New Beautiful Dashboard Active"
+        "message": "✅ Real Data + Beautiful Dashboard Active"
     }
 
 def send_alert(message):
@@ -187,23 +185,9 @@ def send_alert(message):
 
 @app.on_event("startup")
 async def startup():
-    send_alert("✅ <b>NEXUS AI — New Beautiful Dashboard Activated</b>")
+    send_alert("✅ <b>NEXUS AI — Beautiful Dashboard Active</b>")
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
-    
-@app.get("/aether-options")
-def aether_options():
-    nifty = aether_trader.generate_signal("NIFTY")
-    bank = aether_trader.generate_signal("BANKNIFTY")
-    return {
-        "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
-        "nifty": nifty,
-        "banknifty": bank
-    }
-
-# ====================== AETHER OPTIONS - COMPLETELY SEPARATE MODEL ======================
+# ====================== AETHER OPTIONS - 100% SEPARATE MODEL ======================
 @app.get("/aether-options")
 def aether_options():
     """Dedicated endpoint for AetherTrader v2.3 - Naked Options only"""
@@ -213,5 +197,9 @@ def aether_options():
         "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
         "nifty": nifty,
         "banknifty": bank,
-        "message": "AetherTrader v2.3 - Dedicated Naked Options Model (100% separate from core)"
+        "message": "AetherTrader v2.3 - Dedicated Naked Options Model (completely separate from core)"
     }
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
