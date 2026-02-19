@@ -5,6 +5,8 @@ import requests
 import os
 from datetime import datetime
 from apscheduler.schedulers.background import BackgroundScheduler
+from aether_options_model import AetherOptionsTrader
+aether_trader = AetherOptionsTrader(account_size=100000)
 
 app = FastAPI(title="NEXUS AI Glitch Trader")
 
@@ -190,3 +192,13 @@ async def startup():
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
+    
+@app.get("/aether-options")
+def aether_options():
+    nifty = aether_trader.generate_signal("NIFTY")
+    bank = aether_trader.generate_signal("BANKNIFTY")
+    return {
+        "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
+        "nifty": nifty,
+        "banknifty": bank
+    }
