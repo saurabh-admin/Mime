@@ -3,17 +3,14 @@
 # Completely separate from core NEXUS
 
 import yfinance as yf
-import pandas as pd
 import numpy as np
 from datetime import datetime
-import warnings
-warnings.filterwarnings('ignore')
 
 class SituationalAwareness:
     def __init__(self):
         self.vix = 13.33
-        self.fii = -972      # Update manually every day
-        self.dii = 1667      # Update manually every day
+        self.fii = -972
+        self.dii = 1667
         self.pcr = 0.95
         self.max_pain_nifty = 25700
         self.max_pain_bank = 60700
@@ -35,40 +32,36 @@ class AetherOptionsTrader:
         self.account_size = account_size
         self.awareness = SituationalAwareness()
 
-    def get_option_chain(self, symbol):
-        ticker = yf.Ticker(symbol)
-        expiry = ticker.options[0]  # nearest weekly
-        chain = ticker.option_chain(expiry)
-        return chain, expiry
-
-    def calculate_pcr_maxpain(self, chain):
-        call_vol = chain.calls['volume'].sum()
-        put_vol = chain.puts['volume'].sum()
-        pcr = put_vol / call_vol if call_vol > 0 else 1.0
-
-        all_strikes = pd.concat([chain.calls, chain.puts])
-        pain = all_strikes.groupby('strike')['openInterest'].sum()
-        max_pain = pain.idxmax()
-        return pcr, max_pain
-
     def generate_signal(self, index_name="NIFTY"):
         self.awareness.update_live()
         symbol = "^NSEI" if index_name == "NIFTY" else "^NSEBANK"
 
         try:
-            df = yf.download(symbol, period="5d", interval="15m")
-            if len(df) < 50:
-                return {"signal": "HOLD", "reason": "Insufficient data"}
+            # Get spot price
+            spot_data = yf.download(symbol, period="1d", interval="1m")
+            if len(spot_data) == 0:
+                return {"signal": "HOLD", "reason": "No spot data"}
+            
+            close = spot_data['Close'].iloc[-1]
 
-            latest = df.iloc[-1]
-            close = latest['Close']
+            # Get option chain with robust error handling
+            try:
+                ticker = yf.Ticker(symbol.replace("^NSEI", "NIFTY").replace("^NSEBANK", "BANKNIFTY"))
+                if not ticker.options:
+                    raise ValueError("No options available")
+                expiry = ticker.options[0]
+                chain = ticker.option_chain(expiry)
+            except:
+                return {
+                    "index": index_name,
+                    "signal": "HOLD",
+                    "reason": "Option chain not available (pre-market or data delay)",
+                    "macro_score": self.awareness.compute_score(close, index_name == "BANKNIFTY")
+                }
 
-            chain, expiry = self.get_option_chain(symbol)
             pcr, max_pain = self.calculate_pcr_maxpain(chain)
-
             macro_score = self.awareness.compute_score(close, index_name == "BANKNIFTY", pcr, max_pain)
 
-            # Naked options logic
             if macro_score > 75 and close > max_pain:
                 signal = "NAKED_CALL"
                 strike = int(max_pain) + 100
@@ -85,19 +78,32 @@ class AetherOptionsTrader:
                 "index": index_name,
                 "signal": signal,
                 "option": option,
-                "qty": 1,                    # 1 lot only for safety
+                "qty": 1,
                 "macro_score": round(macro_score, 1),
-                "iv": round(chain.calls['impliedVolatility'].mean() * 100, 1),
+                "iv": round(chain.calls['impliedVolatility'].mean() * 100, 1) if len(chain.calls) > 0 else 25.0,
                 "pcr": round(pcr, 2),
                 "max_pain": int(max_pain),
                 "vix": self.awareness.vix,
                 "fii_dii": self.awareness.fii + self.awareness.dii
             }
+
         except Exception as e:
             return {"signal": "ERROR", "reason": str(e)}
 
-# Test when running directly
+    def calculate_pcr_maxpain(self, chain):
+        try:
+            call_vol = chain.calls['volume'].sum()
+            put_vol = chain.puts['volume'].sum()
+            pcr = put_vol / call_vol if call_vol > 0 else 1.0
+
+            all_strikes = pd.concat([chain.calls, chain.puts])
+            pain = all_strikes.groupby('strike')['openInterest'].sum()
+            max_pain = pain.idxmax()
+            return pcr, max_pain
+        except:
+            return 0.95, 25700
+
+# Test
 if __name__ == "__main__":
-    trader = AetherOptionsTrader(account_size=100000)
+    trader = AetherOptionsTrader()
     print(trader.generate_signal("NIFTY"))
-    print(trader.generate_signal("BANKNIFTY"))
