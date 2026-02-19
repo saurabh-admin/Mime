@@ -2,6 +2,6 @@ fastapi
 uvicorn[standard]
 requests
 apscheduler
-python-dotenv
 yfinance
 pandas
+python-dotenv
