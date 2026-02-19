@@ -3,3 +3,5 @@ uvicorn[standard]
 requests
 apscheduler
 python-dotenv
+yfinance
+pandas
