@@ -1,8 +1,9 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse
 from apscheduler.schedulers.background import BackgroundScheduler
 import requests, os
 import yfinance as yf
-from datetime import datetime, timedelta
+from datetime import datetime, time
 
 app = FastAPI(title="NEXUS AI Glitch Trader")
 
@@ -16,41 +17,24 @@ ALL_SYMBOLS = NIFTY50_STOCKS + INDICES
 
 def get_live_signals():
     try:
-        # Download last 5 trading days
         data = yf.download(ALL_SYMBOLS, period="5d", group_by="ticker", auto_adjust=True)
         signals = []
-        
         for symbol in ALL_SYMBOLS:
             try:
                 df = data[symbol].dropna()
                 if len(df) < 2: continue
-                
-                # Last closed candle
                 last_close = df['Close'].iloc[-1]
                 prev_close = df['Close'].iloc[-2]
                 daily_change = (last_close - prev_close) / prev_close * 100
-                
-                # Relative volume (today vs 5-day avg)
                 avg_vol = df['Volume'].rolling(5).mean().iloc[-1]
                 rel_vol = df['Volume'].iloc[-1] / avg_vol if avg_vol > 0 else 1.0
-                
-                # Range %
                 daily_range = (df['High'].iloc[-1] - df['Low'].iloc[-1]) / prev_close * 100
-                
-                # Smart score (different for indices vs stocks)
-                is_index = symbol.startswith("^")
+
                 base_score = abs(daily_change) * 4 + (rel_vol - 1) * 25 + daily_range * 3
                 glitch_score = min(98, max(10, int(base_score)))
-                
+
                 if glitch_score > 65:
-                    if daily_range > 2.5:
-                        anomaly_type = "Volatility Expansion"
-                    elif abs(daily_change) > 1.8:
-                        anomaly_type = "Gap & Reversal"
-                    elif rel_vol > 2.2:
-                        anomaly_type = "Volume Divergence"
-                    else:
-                        anomaly_type = "Accumulation Glitch"
+                    anomaly_type = "Volatility Expansion" if daily_range > 2.5 else "Gap & Reversal" if abs(daily_change) > 1.8 else "Volume Divergence" if rel_vol > 2.2 else "Accumulation Glitch"
                     severity = "HIGH" if glitch_score > 82 else "MEDIUM"
                     action = "BUY" if daily_change > 0 else "SELL"
                     size = f"{min(88, int(glitch_score * 0.82))}%"
@@ -61,12 +45,10 @@ def get_live_signals():
                     action = "HOLD"
                     size = "0%"
                     edge = f"{daily_change:+.2f}%"
-                
-                category = "Index" if is_index else "Stock"
-                
+
                 signals.append({
                     "symbol": symbol,
-                    "category": category,
+                    "category": "Index" if symbol.startswith("^") else "Stock",
                     "type": anomaly_type,
                     "severity": severity,
                     "action": action,
@@ -74,46 +56,69 @@ def get_live_signals():
                     "edge": edge,
                     "close": round(last_close, 2),
                     "glitch_score": glitch_score,
-                    "daily_change_pct": round(daily_change, 2),
-                    "relative_volume": round(rel_vol, 2)
+                    "daily_change_pct": round(daily_change, 2)
                 })
             except:
                 pass
-        
-        # Sort by strength
         signals.sort(key=lambda x: x["glitch_score"], reverse=True)
         return signals
     except:
         return [{"symbol": "SYSTEM", "category": "Error", "type": "Data Issue", "severity": "LOW", "action": "RETRY", "size": "0%", "edge": "0.0%", "close": 0, "glitch_score": 0}]
 
+# Beautiful HTML Dashboard (Step 1)
+@app.get("/", response_class=HTMLResponse)
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard():
+    signals = get_live_signals()
+    html = """
+    <html>
+    <head><title>NEXUS AI Glitch Trader</title>
+    <style>body{font-family:Arial;background:#0f172a;color:#e2e8f0;padding:20px;}
+    table{border-collapse:collapse;width:100%;margin-top:20px;}
+    th,td{border:1px solid #334155;padding:10px;text-align:left;}
+    th{background:#1e2937;}
+    .HIGH{background:#7f1d1d;color:white;}
+    .MEDIUM{background:#78350f;color:white;}
+    .LOW{background:#14532d;color:white;}
+    </style></head>
+    <body>
+    <h1>🚀 NEXUS AI Glitch Trader — Live</h1>
+    <p>Updated: """ + datetime.now().strftime("%Y-%m-%d %H:%M IST") + """</p>
+    <table>
+    <tr><th>Symbol</th><th>Category</th><th>Type</th><th>Severity</th><th>Action</th><th>Size</th><th>Edge</th><th>Close</th><th>Score</th></tr>
+    """
+    for s in signals:
+        html += f"<tr><td>{s['symbol']}</td><td>{s['category']}</td><td>{s['type']}</td><td class='{s['severity']}'>{s['severity']}</td><td>{s['action']}</td><td>{s['size']}</td><td>{s['edge']}</td><td>{s['close']}</td><td>{s['glitch_score']}</td></tr>"
+    html += "</table></body></html>"
+    return html
+
+# JSON API (keeps old /signals)
 @app.get("/signals")
 def get_signals():
-    live_signals = get_live_signals()
     return {
         "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
-        "market_status": "Pre-Market" if datetime.now().hour < 9 else "Market Open" if datetime.now().hour < 15 else "Closed",
-        "total_symbols": len(live_signals),
-        "signals": live_signals,
-        "message": "✅ Real Nifty 50 + Bank Nifty + Sensex + 50 Stocks • Improved Phase 4 RL Active"
+        "signals": get_live_signals(),
+        "message": "✅ Real Data + Beautiful Dashboard at /dashboard"
     }
 
-# Telegram alert (HIGH only)
+# Daily Morning Summary (Step 2 - 8:30 AM IST)
+def send_morning_summary():
+    signals = get_live_signals()
+    high_signals = [s for s in signals if s["severity"] == "HIGH"]
+    msg = f"🌅 <b>NEXUS Daily Morning Summary</b>\n\nDate: {datetime.now().strftime('%Y-%m-%d')}\nTotal Signals: {len(signals)}\nHIGH Alerts: {len(high_signals)}\n\n"
+    for s in high_signals[:5]:
+        msg += f"{s['symbol']} — {s['type']} | {s['action']} {s['size']} | Edge: {s['edge']}\n"
+    send_alert(msg)
+
 def send_alert(message):
     if TELEGRAM_TOKEN and TELEGRAM_CHAT_ID:
         url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
         requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"})
 
-def daily_alert_checker():
-    signals = get_live_signals()
-    for s in signals:
-        if s["severity"] == "HIGH" and s["glitch_score"] > 80:
-            msg = f"🚨 <b>NEXUS HIGH ALERT</b>\n\n{s['symbol']} ({s['category']}) — {s['type']}\nScore: {s['glitch_score']}\nAction: {s['action']} {s['size']}\nEdge: {s['edge']}\nClose: {s['close']}\n\nLive: https://mime-production.up.railway.app/signals"
-            send_alert(msg)
-
 scheduler = BackgroundScheduler()
-scheduler.add_job(daily_alert_checker, 'interval', seconds=60)
+scheduler.add_job(send_morning_summary, 'cron', hour=8, minute=30, timezone="Asia/Kolkata")
 scheduler.start()
 
 @app.on_event("startup")
 async def startup():
-    send_alert("✅ <b>NEXUS AI — REAL DATA + IMPROVED LOGIC ENABLED</b>\n\nNow with daily % change, relative volume, sorted signals, and better index handling.")
+    send_alert("✅ <b>NEXUS AI — Steps 1-4 Activated</b>\nBeautiful Dashboard + Daily 8:30 AM Summary Active")
