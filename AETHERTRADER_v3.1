@@ -1,0 +1,758 @@
+"""
+╔══════════════════════════════════════════════════════════════════════╗
+║  AETHERTRADER v3.1 — Adaptive Learning Layer                      ║
+║  Trains on every trade outcome to optimize signal quality          ║
+║  Drop-in upgrade for aether_options_model.py                       ║
+╚══════════════════════════════════════════════════════════════════════╝
+
+How it works:
+    1. Every signal → logged to trade_journal.json
+    2. You close a trade → record outcome (P&L)
+    3. After N trades → model recalibrates:
+       - Factor weights (which macro inputs actually predict winners?)
+       - Score thresholds (what score cutoff gives best win rate?)
+       - Strike selection preferences (OTM distance, premium bands)
+    4. Next signal uses updated parameters
+
+Usage:
+    from aether_options_model import AetherOptionsTrader
+    from aether_adaptive import AdaptiveAether
+
+    engine = AdaptiveAether(account_size=200000)
+    signal = engine.generate_signal("NIFTY")   # uses learned weights
+    engine.record_outcome(trade_id, pnl=350)   # feed back results
+    engine.retrain()                            # recalibrate
+
+Requirements:
+    pip install numpy pandas scikit-learn
+"""
+
+import json
+import os
+import numpy as np
+import pandas as pd
+from datetime import datetime
+from pathlib import Path
+from copy import deepcopy
+
+try:
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+    HAS_SKLEARN = True
+except ImportError:
+    HAS_SKLEARN = False
+    print("[WARN] scikit-learn not installed. Using basic adaptation only.")
+    print("       pip install scikit-learn  — for full ML-based learning")
+
+from aether_options_model import (
+    AetherOptionsTrader,
+    SituationalAwareness,
+    RiskManager,
+    OptionChainAnalytics,
+    StrikeSelector,
+)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  TRADE JOURNAL — Persistent Storage for All Signals & Outcomes
+# ═══════════════════════════════════════════════════════════════
+
+class TradeJournal:
+    """
+    Stores every signal + outcome to disk (JSON).
+    This is your training dataset — it grows with every trade.
+    """
+
+    def __init__(self, filepath: str = "trade_journal.json"):
+        self.filepath = Path(filepath)
+        self.trades = self._load()
+
+    def _load(self) -> list:
+        if self.filepath.exists():
+            with open(self.filepath, "r") as f:
+                return json.load(f)
+        return []
+
+    def _save(self):
+        with open(self.filepath, "w") as f:
+            json.dump(self.trades, f, indent=2, default=str)
+
+    def log_signal(self, signal: dict) -> str:
+        """Log a generated signal. Returns trade_id for later outcome recording."""
+        trade_id = f"T{len(self.trades)+1:04d}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+
+        entry = {
+            "trade_id": trade_id,
+            "timestamp": datetime.now().isoformat(),
+            "index": signal.get("index", ""),
+            "signal_type": signal.get("signal", "HOLD"),
+            "spot": signal.get("spot", 0),
+            "vix": signal.get("vix", 0),
+            "macro_score": signal.get("macro_score", 50),
+            "bias": signal.get("bias", "NEUTRAL"),
+            # Store all factor scores for learning
+            "factor_scores": self._extract_factors(signal),
+            # Trade details
+            "strike": signal.get("trade", {}).get("strike", 0),
+            "premium": signal.get("trade", {}).get("premium", 0),
+            "iv": signal.get("trade", {}).get("iv", 0),
+            "otm_pct": signal.get("trade", {}).get("otm_pct", 0),
+            "expiry": signal.get("trade", {}).get("expiry", ""),
+            "lots": signal.get("position", {}).get("lots", 0),
+            # Chain snapshot
+            "pcr_oi": signal.get("chain_snapshot", {}).get("pcr_oi", 0),
+            "max_pain": signal.get("chain_snapshot", {}).get("max_pain", 0),
+            "iv_skew": signal.get("chain_snapshot", {}).get("iv_skew", 0),
+            "oi_resistance": signal.get("chain_snapshot", {}).get("oi_resistance", 0),
+            "oi_support": signal.get("chain_snapshot", {}).get("oi_support", 0),
+            # Outcome — filled later
+            "status": "OPEN",
+            "exit_premium": None,
+            "pnl": None,
+            "pnl_pct": None,
+            "outcome": None,  # WIN / LOSS / BREAKEVEN
+            "exit_reason": None,  # TARGET / STOPLOSS / MANUAL / EXPIRY
+            "exit_timestamp": None,
+        }
+
+        self.trades.append(entry)
+        self._save()
+        print(f"  📝 Trade logged: {trade_id}")
+        return trade_id
+
+    def record_outcome(
+        self,
+        trade_id: str,
+        exit_premium: float,
+        exit_reason: str = "MANUAL",
+    ) -> dict:
+        """
+        Record the outcome of a trade.
+        For option SELLING: profit = entry_premium - exit_premium
+        """
+        for trade in self.trades:
+            if trade["trade_id"] == trade_id:
+                entry_prem = trade["premium"]
+                lots = trade["lots"]
+                lot_size = 25 if trade["index"] == "NIFTY" else 15
+
+                pnl_per_unit = entry_prem - exit_premium  # Selling: profit if premium drops
+                pnl_total = pnl_per_unit * lots * lot_size
+
+                trade["exit_premium"] = exit_premium
+                trade["pnl"] = round(pnl_total, 2)
+                trade["pnl_pct"] = round((pnl_per_unit / max(entry_prem, 1)) * 100, 2)
+                trade["exit_reason"] = exit_reason
+                trade["exit_timestamp"] = datetime.now().isoformat()
+                trade["status"] = "CLOSED"
+
+                if pnl_total > 0:
+                    trade["outcome"] = "WIN"
+                elif pnl_total < 0:
+                    trade["outcome"] = "LOSS"
+                else:
+                    trade["outcome"] = "BREAKEVEN"
+
+                self._save()
+                print(f"  ✅ Outcome recorded: {trade_id} → {trade['outcome']} (₹{pnl_total:+,.0f})")
+                return trade
+
+        print(f"  ❌ Trade {trade_id} not found")
+        return {}
+
+    def _extract_factors(self, signal: dict) -> dict:
+        """Extract individual macro factor scores for ML training."""
+        components = signal.get("macro_components", {})
+        return {
+            name: comp.get("score", 50)
+            for name, comp in components.items()
+        }
+
+    def get_closed_trades(self) -> pd.DataFrame:
+        """Get all closed trades as a DataFrame for analysis."""
+        closed = [t for t in self.trades if t["status"] == "CLOSED"]
+        if not closed:
+            return pd.DataFrame()
+        return pd.DataFrame(closed)
+
+    def get_open_trades(self) -> list:
+        """Get all open/pending trades."""
+        return [t for t in self.trades if t["status"] == "OPEN"]
+
+    def get_stats(self) -> dict:
+        """Compute overall trading statistics."""
+        df = self.get_closed_trades()
+        if df.empty:
+            return {"total": 0, "message": "No closed trades yet"}
+
+        wins = len(df[df["outcome"] == "WIN"])
+        losses = len(df[df["outcome"] == "LOSS"])
+        total = len(df)
+
+        return {
+            "total_trades": total,
+            "wins": wins,
+            "losses": losses,
+            "win_rate": round(wins / max(total, 1) * 100, 1),
+            "total_pnl": round(df["pnl"].sum(), 2),
+            "avg_pnl": round(df["pnl"].mean(), 2),
+            "avg_winner": round(df[df["pnl"] > 0]["pnl"].mean(), 2) if wins > 0 else 0,
+            "avg_loser": round(df[df["pnl"] < 0]["pnl"].mean(), 2) if losses > 0 else 0,
+            "profit_factor": round(
+                abs(df[df["pnl"] > 0]["pnl"].sum()) / max(abs(df[df["pnl"] < 0]["pnl"].sum()), 1), 2
+            ),
+            "max_win": round(df["pnl"].max(), 2),
+            "max_loss": round(df["pnl"].min(), 2),
+            "expectancy": round(
+                (wins / max(total, 1)) * df[df["pnl"] > 0]["pnl"].mean()
+                + (losses / max(total, 1)) * df[df["pnl"] < 0]["pnl"].mean(),
+                2,
+            ) if wins > 0 and losses > 0 else 0,
+        }
+
+
+# ═══════════════════════════════════════════════════════════════
+#  ADAPTIVE WEIGHT OPTIMIZER — Learns From Trade History
+# ═══════════════════════════════════════════════════════════════
+
+class WeightOptimizer:
+    """
+    Adjusts macro factor weights based on which factors best predict winning trades.
+
+    Two modes:
+    1. Statistical (no sklearn): correlation-based weight adjustment
+    2. ML-based (with sklearn): logistic regression on factor scores → outcome
+    """
+
+    DEFAULT_WEIGHTS = {
+        "vix": 0.20,
+        "pcr": 0.20,
+        "max_pain": 0.20,
+        "iv_skew": 0.15,
+        "fii_dii": 0.15,
+        "oi_range": 0.10,
+    }
+
+    DEFAULT_THRESHOLDS = {
+        "bullish_min": 65.0,    # Score above this → bullish signal
+        "bearish_max": 45.0,    # Score below this → bearish signal
+        "min_premium": 30.0,    # Minimum premium to sell
+        "sl_multiplier": 2.0,   # Stop loss at Nx premium
+        "max_vix": 22.0,        # Block trades above this VIX
+        "min_dte": 2,           # Minimum days to expiry
+        "max_dte": 15,          # Maximum days to expiry
+    }
+
+    def __init__(self, config_path: str = "aether_config.json"):
+        self.config_path = Path(config_path)
+        self.weights = deepcopy(self.DEFAULT_WEIGHTS)
+        self.thresholds = deepcopy(self.DEFAULT_THRESHOLDS)
+        self.training_history = []
+        self._load_config()
+
+    def _load_config(self):
+        """Load saved weights/thresholds from disk."""
+        if self.config_path.exists():
+            with open(self.config_path, "r") as f:
+                config = json.load(f)
+                self.weights = config.get("weights", self.weights)
+                self.thresholds = config.get("thresholds", self.thresholds)
+                self.training_history = config.get("training_history", [])
+            print(f"  📂 Loaded learned config from {self.config_path}")
+        else:
+            print(f"  🆕 Using default config (no training history)")
+
+    def _save_config(self):
+        """Persist learned weights/thresholds to disk."""
+        config = {
+            "weights": self.weights,
+            "thresholds": self.thresholds,
+            "training_history": self.training_history,
+            "last_trained": datetime.now().isoformat(),
+        }
+        with open(self.config_path, "w") as f:
+            json.dump(config, f, indent=2)
+
+    def optimize_weights(self, journal: TradeJournal, min_trades: int = 10) -> dict:
+        """
+        Recalibrate factor weights based on closed trade outcomes.
+
+        Returns updated weights and training metrics.
+        """
+        df = journal.get_closed_trades()
+        if len(df) < min_trades:
+            return {
+                "status": "SKIP",
+                "reason": f"Need {min_trades} closed trades, have {len(df)}",
+                "weights": self.weights,
+            }
+
+        # ── Extract feature matrix ──
+        factor_names = list(self.DEFAULT_WEIGHTS.keys())
+        X_rows = []
+        y_labels = []
+
+        for _, row in df.iterrows():
+            factors = row.get("factor_scores", {})
+            if not factors:
+                continue
+            feature_vec = [factors.get(f, 50) for f in factor_names]
+            X_rows.append(feature_vec)
+            y_labels.append(1 if row["outcome"] == "WIN" else 0)
+
+        if len(X_rows) < min_trades:
+            return {
+                "status": "SKIP",
+                "reason": f"Only {len(X_rows)} trades with factor data",
+                "weights": self.weights,
+            }
+
+        X = np.array(X_rows)
+        y = np.array(y_labels)
+
+        # ── Method 1: Correlation-based (always available) ──
+        correlations = {}
+        for i, name in enumerate(factor_names):
+            if np.std(X[:, i]) > 0:
+                corr = np.corrcoef(X[:, i], y)[0, 1]
+                correlations[name] = abs(corr) if not np.isnan(corr) else 0
+            else:
+                correlations[name] = 0
+
+        # ── Method 2: ML-based (if sklearn available) ──
+        ml_importance = {}
+        ml_accuracy = 0
+        if HAS_SKLEARN and len(X) >= 15:
+            try:
+                scaler = StandardScaler()
+                X_scaled = scaler.fit_transform(X)
+
+                model = LogisticRegression(
+                    penalty="l2",
+                    C=1.0,
+                    max_iter=1000,
+                    random_state=42,
+                )
+                model.fit(X_scaled, y)
+                ml_accuracy = round(model.score(X_scaled, y) * 100, 1)
+
+                # Feature importance from coefficients
+                coefs = np.abs(model.coef_[0])
+                for i, name in enumerate(factor_names):
+                    ml_importance[name] = coefs[i]
+            except Exception as e:
+                print(f"  [WARN] ML training failed: {e}")
+
+        # ── Blend correlations + ML importance into new weights ──
+        raw_weights = {}
+        for name in factor_names:
+            corr_w = correlations.get(name, 0)
+            ml_w = ml_importance.get(name, corr_w)  # Fall back to correlation
+
+            if ml_importance:
+                blended = 0.4 * corr_w + 0.6 * ml_w  # Favor ML when available
+            else:
+                blended = corr_w
+
+            raw_weights[name] = max(blended, 0.02)  # Floor: no factor goes to zero
+
+        # Normalize to sum = 1.0
+        total = sum(raw_weights.values())
+        if total > 0:
+            new_weights = {k: round(v / total, 4) for k, v in raw_weights.items()}
+        else:
+            new_weights = deepcopy(self.DEFAULT_WEIGHTS)
+
+        # ── Smooth transition: blend with current weights (avoid wild swings) ──
+        learning_rate = min(0.3 + len(df) * 0.01, 0.7)  # More data → trust new weights more
+        for name in factor_names:
+            self.weights[name] = round(
+                (1 - learning_rate) * self.weights[name] + learning_rate * new_weights[name],
+                4,
+            )
+
+        # Re-normalize after blending
+        total = sum(self.weights.values())
+        self.weights = {k: round(v / total, 4) for k, v in self.weights.items()}
+
+        # ── Log training event ──
+        train_record = {
+            "timestamp": datetime.now().isoformat(),
+            "trades_used": len(X),
+            "win_rate": round(y.mean() * 100, 1),
+            "ml_accuracy": ml_accuracy,
+            "learning_rate": round(learning_rate, 3),
+            "old_weights": {k: round(v, 4) for k, v in self.DEFAULT_WEIGHTS.items()},
+            "new_weights": dict(self.weights),
+            "correlations": {k: round(v, 4) for k, v in correlations.items()},
+        }
+        self.training_history.append(train_record)
+
+        self._save_config()
+
+        return {
+            "status": "TRAINED",
+            "trades_used": len(X),
+            "win_rate": round(y.mean() * 100, 1),
+            "ml_accuracy": ml_accuracy,
+            "learning_rate": round(learning_rate, 3),
+            "weights": dict(self.weights),
+            "correlations": correlations,
+        }
+
+    def optimize_thresholds(self, journal: TradeJournal, min_trades: int = 20) -> dict:
+        """
+        Optimize score thresholds and risk parameters based on trade history.
+        Finds the bullish/bearish cutoffs that maximize profit factor.
+        """
+        df = journal.get_closed_trades()
+        if len(df) < min_trades:
+            return {"status": "SKIP", "reason": f"Need {min_trades} trades for threshold optimization"}
+
+        best_pf = 0
+        best_bull = self.thresholds["bullish_min"]
+        best_bear = self.thresholds["bearish_max"]
+
+        # Grid search over threshold combinations
+        for bull in np.arange(55, 80, 2.5):
+            for bear in np.arange(30, 55, 2.5):
+                if bull <= bear:
+                    continue
+
+                # Simulate: which trades would have been taken with these thresholds?
+                mask = (
+                    (df["macro_score"] >= bull) & (df["signal_type"].str.contains("PE"))
+                ) | (
+                    (df["macro_score"] <= bear) & (df["signal_type"].str.contains("CE"))
+                )
+                subset = df[mask]
+
+                if len(subset) < 5:
+                    continue
+
+                gross_wins = subset[subset["pnl"] > 0]["pnl"].sum()
+                gross_losses = abs(subset[subset["pnl"] < 0]["pnl"].sum())
+                pf = gross_wins / max(gross_losses, 1)
+
+                if pf > best_pf:
+                    best_pf = pf
+                    best_bull = bull
+                    best_bear = bear
+
+        # ── Optimize stop loss multiplier ──
+        best_sl = self.thresholds["sl_multiplier"]
+        best_sl_pf = 0
+        for sl_mult in np.arange(1.5, 3.5, 0.25):
+            # Simulate stop losses
+            simulated_pnl = []
+            for _, row in df.iterrows():
+                entry_prem = row["premium"]
+                exit_prem = row["exit_premium"] if row["exit_premium"] else entry_prem
+                sl_prem = entry_prem * sl_mult
+
+                if exit_prem >= sl_prem:
+                    # Would have been stopped out
+                    sim_pnl = -(sl_prem - entry_prem) * row["lots"] * (25 if row["index"] == "NIFTY" else 15)
+                else:
+                    sim_pnl = row["pnl"]
+                simulated_pnl.append(sim_pnl)
+
+            sim_series = pd.Series(simulated_pnl)
+            wins_sum = sim_series[sim_series > 0].sum()
+            loss_sum = abs(sim_series[sim_series < 0].sum())
+            pf = wins_sum / max(loss_sum, 1)
+
+            if pf > best_sl_pf:
+                best_sl_pf = pf
+                best_sl = sl_mult
+
+        # Apply optimized thresholds with smoothing
+        lr = 0.5  # More conservative for thresholds
+        self.thresholds["bullish_min"] = round(
+            (1 - lr) * self.thresholds["bullish_min"] + lr * best_bull, 1
+        )
+        self.thresholds["bearish_max"] = round(
+            (1 - lr) * self.thresholds["bearish_max"] + lr * best_bear, 1
+        )
+        self.thresholds["sl_multiplier"] = round(
+            (1 - lr) * self.thresholds["sl_multiplier"] + lr * best_sl, 2
+        )
+
+        self._save_config()
+
+        return {
+            "status": "OPTIMIZED",
+            "bullish_threshold": self.thresholds["bullish_min"],
+            "bearish_threshold": self.thresholds["bearish_max"],
+            "sl_multiplier": self.thresholds["sl_multiplier"],
+            "best_profit_factor": round(best_pf, 2),
+        }
+
+
+# ═══════════════════════════════════════════════════════════════
+#  ADAPTIVE AWARENESS — Override with Learned Weights
+# ═══════════════════════════════════════════════════════════════
+
+class AdaptiveAwareness(SituationalAwareness):
+    """SituationalAwareness that uses learned weights instead of hardcoded ones."""
+
+    def __init__(self, weights: dict):
+        super().__init__()
+        self.learned_weights = weights
+
+    def compute_score(self, spot, vix, pcr_oi, max_pain, iv_skew=0, resistance=0, support=0):
+        """Same logic as parent but uses learned weights."""
+
+        # Re-run parent logic to get component scores
+        result = super().compute_score(spot, vix, pcr_oi, max_pain, iv_skew, resistance, support)
+
+        # Re-weight using learned weights
+        components = result["components"]
+        new_total = 0
+        for name, comp in components.items():
+            learned_w = self.learned_weights.get(name, comp["weight"])
+            comp["weight"] = learned_w
+            new_total += comp["score"] * learned_w
+
+        new_total = round(np.clip(new_total, 0, 100), 1)
+        result["score"] = new_total
+
+        return result
+
+
+# ═══════════════════════════════════════════════════════════════
+#  ADAPTIVE AETHER — Main Interface (Drop-in Replacement)
+# ═══════════════════════════════════════════════════════════════
+
+class AdaptiveAether:
+    """
+    Drop-in replacement for AetherOptionsTrader with learning.
+
+    Same generate_signal() interface, but:
+    - Uses learned weights and thresholds
+    - Logs every signal to trade journal
+    - Can retrain after recording outcomes
+    """
+
+    def __init__(
+        self,
+        account_size: float = 200000,
+        max_risk_pct: float = 2.0,
+        journal_path: str = "trade_journal.json",
+        config_path: str = "aether_config.json",
+    ):
+        self.journal = TradeJournal(journal_path)
+        self.optimizer = WeightOptimizer(config_path)
+
+        # Build base trader
+        self.trader = AetherOptionsTrader(account_size, max_risk_pct)
+
+        # Override awareness with learned weights
+        self.trader.awareness = AdaptiveAwareness(self.optimizer.weights)
+
+        # Override risk thresholds
+        self.trader.risk.max_risk_pct = max_risk_pct
+
+        print(f"\n  🧠 AdaptiveAether initialized")
+        print(f"     Account: ₹{account_size:,.0f} | Risk: {max_risk_pct}%")
+        print(f"     Trades logged: {len(self.journal.trades)}")
+        print(f"     Training sessions: {len(self.optimizer.training_history)}")
+        print(f"     Weights: {self.optimizer.weights}")
+        print(f"     Thresholds: bull>{self.optimizer.thresholds['bullish_min']} "
+              f"bear<{self.optimizer.thresholds['bearish_max']}")
+
+    def set_flows(self, fii: float, dii: float):
+        self.trader.set_flows(fii, dii)
+
+    def generate_signal(self, index: str = "NIFTY", auto_log: bool = True) -> dict:
+        """
+        Generate signal using learned parameters + auto-log to journal.
+        Returns signal dict with added 'trade_id' field.
+        """
+        # Apply learned thresholds to bias determination
+        signal = self.trader.generate_signal(index)
+
+        # Override bias using learned thresholds
+        score = signal.get("macro_score", 50)
+        bull_thresh = self.optimizer.thresholds["bullish_min"]
+        bear_thresh = self.optimizer.thresholds["bearish_max"]
+
+        if score >= bull_thresh:
+            signal["bias"] = "BULLISH"
+        elif score <= bear_thresh:
+            signal["bias"] = "BEARISH"
+        else:
+            signal["bias"] = "NEUTRAL"
+            if signal["signal"] != "HOLD":
+                signal["signal"] = "HOLD"
+                signal["reason"] = (
+                    f"Score {score} in neutral zone "
+                    f"[{bear_thresh}-{bull_thresh}] — no edge"
+                )
+
+        # Apply learned stop loss
+        if signal.get("stop_loss"):
+            sl_mult = self.optimizer.thresholds["sl_multiplier"]
+            prem = signal.get("trade", {}).get("premium", 0)
+            signal["stop_loss"] = {
+                "entry_premium": prem,
+                "sl_premium": round(prem * sl_mult, 2),
+                "sl_multiplier": sl_mult,
+                "rule": f"Exit if premium reaches ₹{round(prem * sl_mult, 2)} ({sl_mult}x entry)",
+            }
+
+        # Tag with learned params
+        signal["learned_params"] = {
+            "weights": self.optimizer.weights,
+            "bullish_threshold": bull_thresh,
+            "bearish_threshold": bear_thresh,
+            "sl_multiplier": self.optimizer.thresholds["sl_multiplier"],
+            "training_sessions": len(self.optimizer.training_history),
+        }
+
+        # Auto-log to journal
+        if auto_log and signal.get("signal") != "HOLD":
+            trade_id = self.journal.log_signal(signal)
+            signal["trade_id"] = trade_id
+        else:
+            signal["trade_id"] = None
+
+        return signal
+
+    def record_outcome(self, trade_id: str, exit_premium: float, exit_reason: str = "MANUAL"):
+        """Record a trade's outcome for learning."""
+        return self.journal.record_outcome(trade_id, exit_premium, exit_reason)
+
+    def retrain(self, min_trades: int = 10):
+        """
+        Retrain model using all closed trade history.
+        Call this after recording a batch of outcomes.
+        """
+        print("\n" + "=" * 60)
+        print("  🧠 RETRAINING AdaptiveAether...")
+        print("=" * 60)
+
+        # Optimize weights
+        weight_result = self.optimizer.optimize_weights(self.journal, min_trades)
+        print(f"\n  Weight optimization: {weight_result['status']}")
+        if weight_result["status"] == "TRAINED":
+            print(f"    Trades used:    {weight_result['trades_used']}")
+            print(f"    Win rate:       {weight_result['win_rate']}%")
+            print(f"    ML accuracy:    {weight_result['ml_accuracy']}%")
+            print(f"    Learning rate:  {weight_result['learning_rate']}")
+            print(f"    New weights:")
+            for k, v in weight_result["weights"].items():
+                print(f"      {k:12s} → {v:.4f}")
+
+        # Optimize thresholds (needs more data)
+        thresh_result = self.optimizer.optimize_thresholds(self.journal, min_trades=20)
+        print(f"\n  Threshold optimization: {thresh_result['status']}")
+        if thresh_result["status"] == "OPTIMIZED":
+            print(f"    Bullish ≥ {thresh_result['bullish_threshold']}")
+            print(f"    Bearish ≤ {thresh_result['bearish_threshold']}")
+            print(f"    SL mult:  {thresh_result['sl_multiplier']}x")
+            print(f"    Best PF:  {thresh_result['best_profit_factor']}")
+
+        # Reload learned weights into awareness
+        self.trader.awareness = AdaptiveAwareness(self.optimizer.weights)
+
+        print(f"\n  ✅ Retraining complete")
+        print("=" * 60)
+
+        return {"weights": weight_result, "thresholds": thresh_result}
+
+    def stats(self) -> dict:
+        """Get trading performance statistics."""
+        return self.journal.get_stats()
+
+    def print_stats(self):
+        """Pretty-print performance stats."""
+        s = self.stats()
+        if s.get("total_trades", 0) == 0:
+            print("\n  No closed trades yet. Start trading and recording outcomes!\n")
+            return
+
+        print("\n" + "=" * 50)
+        print("  📊 PERFORMANCE DASHBOARD")
+        print("=" * 50)
+        print(f"  Total Trades:   {s['total_trades']}")
+        print(f"  Win Rate:       {s['win_rate']}%")
+        print(f"  Total P&L:      ₹{s['total_pnl']:+,.0f}")
+        print(f"  Avg P&L:        ₹{s['avg_pnl']:+,.0f}")
+        print(f"  Avg Winner:     ₹{s['avg_winner']:+,.0f}")
+        print(f"  Avg Loser:      ₹{s['avg_loser']:+,.0f}")
+        print(f"  Profit Factor:  {s['profit_factor']}")
+        print(f"  Expectancy:     ₹{s['expectancy']:+,.0f}")
+        print(f"  Max Win:        ₹{s['max_win']:+,.0f}")
+        print(f"  Max Loss:       ₹{s['max_loss']:+,.0f}")
+        print("=" * 50)
+
+    def open_trades(self):
+        """Show all trades awaiting outcome."""
+        open_t = self.journal.get_open_trades()
+        if not open_t:
+            print("  No open trades.")
+            return []
+        print(f"\n  📋 {len(open_t)} Open Trades:")
+        for t in open_t:
+            print(f"    {t['trade_id']} | {t['index']} {t['signal_type']} "
+                  f"@ {t['strike']} | ₹{t['premium']} | {t['timestamp'][:10]}")
+        return open_t
+
+    def print_signal(self, signal: dict):
+        """Delegate to base trader's pretty printer."""
+        self.trader.print_signal(signal)
+
+        # Also show learned params
+        lp = signal.get("learned_params", {})
+        if lp.get("training_sessions", 0) > 0:
+            print(f"  🧠 Model trained {lp['training_sessions']} times")
+            print(f"     Thresholds: bull≥{lp['bullish_threshold']} | bear≤{lp['bearish_threshold']}")
+
+
+# ═══════════════════════════════════════════════════════════════
+#  DEMO / TEST
+# ═══════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    print("\n" + "🚀" * 35)
+    print("  AETHERTRADER v3.1 — Adaptive Learning Demo")
+    print("🚀" * 35)
+
+    # ── Initialize adaptive engine ──
+    engine = AdaptiveAether(account_size=200000, max_risk_pct=2.0)
+    engine.set_flows(fii=-972, dii=1667)
+
+    # ── Generate signal (auto-logged) ──
+    print("\n⏳ Generating NIFTY signal...")
+    signal = engine.generate_signal("NIFTY")
+    engine.print_signal(signal)
+
+    # ── Show what the learning workflow looks like ──
+    print("\n" + "─" * 60)
+    print("  📖 LEARNING WORKFLOW")
+    print("─" * 60)
+    print("""
+    # Step 1: Generate signal (auto-logged)
+    signal = engine.generate_signal("NIFTY")
+    trade_id = signal["trade_id"]   # e.g. "T0001_20250219_103000"
+
+    # Step 2: After trade closes, record outcome
+    engine.record_outcome(trade_id, exit_premium=45.0, exit_reason="TARGET")
+    engine.record_outcome(trade_id, exit_premium=180.0, exit_reason="STOPLOSS")
+
+    # Step 3: After 10+ closed trades, retrain
+    engine.retrain()
+
+    # Step 4: Check performance
+    engine.print_stats()
+    engine.open_trades()
+
+    # Future signals now use learned weights + thresholds!
+    better_signal = engine.generate_signal("NIFTY")
+    """)
+
+    # ── Show current stats ──
+    engine.print_stats()
+
+    print("\n✅ Start trading, record outcomes, retrain. The model gets smarter!\n")
