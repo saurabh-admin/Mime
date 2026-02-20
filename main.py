@@ -2,17 +2,24 @@ from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from datetime import datetime
 
-# ================== CORE NEXUS MODEL (unchanged) ==================
+# ================== CORE NEXUS MODEL ==================
 from signal_generator import generate_signals
 from options_handler import add_options_data
 
-# ================== AETHERTRADER v3.1 — 100% SEPARATE ADAPTIVE OPTIONS MODEL ==================
+# ================== AETHERTRADER v3.1 (100% SEPARATE) ==================
 from aether_options_model import AetherOptionsTrader
+
+# ================== QUANTENGINE v1.0 (100% SEPARATE) ==================
+from quant_engine import QuantEngine
+
+# ================== ADVANCED MODELS (100% SEPARATE) ==================
+from advanced_models import AdvancedModelsEngine
 
 app = FastAPI(title="NEXUS AI Glitch Trader")
 
-# Initialize Aether v3.1 separately (no logic shared with core)
+# Initialize all models separately
 aether_trader = AetherOptionsTrader(account_size=200000)
+advanced_engine = AdvancedModelsEngine()
 
 # ====================== CORE NEXUS DASHBOARD ======================
 @app.get("/dashboard", response_class=HTMLResponse)
@@ -90,18 +97,59 @@ def get_signals():
         "message": "Core NEXUS Model"
     }
 
-# ====================== AETHERTRADER v3.1 — 100% SEPARATE ADAPTIVE OPTIONS MODEL ======================
+# ====================== AETHERTRADER v3.1 — 100% SEPARATE ======================
 @app.get("/aether-v3")
 def aether_v3():
-    """Dedicated endpoint for AetherTrader v3.1 - Adaptive Naked Options Model"""
+    """Dedicated endpoint for AetherTrader v3.1"""
     nifty = aether_trader.generate_signal("NIFTY")
     bank = aether_trader.generate_signal("BANKNIFTY")
     return {
         "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
         "nifty": nifty,
         "banknifty": bank,
-        "message": "AetherTrader v3.1 - Adaptive Naked Options Model (completely separate from core)"
+        "message": "AetherTrader v3.1 - Adaptive Naked Options Model (completely separate)"
     }
+
+# ====================== QUANTENGINE v1.0 — 100% SEPARATE ======================
+@app.get("/quant-engine")
+def quant_engine():
+    """Dedicated endpoint for QuantEngine v1.0 (20+ mathematical models)"""
+    try:
+        import yfinance as yf
+        prices = yf.download("^NSEI", period="2y", interval="1d")['Close'].values
+        market = prices
+        engine = QuantEngine(prices, market, "NIFTY")
+        results = engine.run_all(verbose=False)
+        return {
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
+            "symbol": "NIFTY",
+            "unified_signal": results.get('signal', {}),
+            "key_metrics": {
+                "gbm_mu": results.get('gbm', {}).get('mu_annual'),
+                "garch_persistence": results.get('garch', {}).get('persistence'),
+                "fat_tails_verdict": results.get('fat_tails', {}).get('verdict'),
+            },
+            "message": "QuantEngine v1.0 - 20 Mathematical Models (completely separate)"
+        }
+    except Exception as e:
+        return {"error": str(e), "message": "QuantEngine v1.0 ready"}
+
+# ====================== ADVANCED MODELS — 100% SEPARATE ======================
+@app.get("/advanced-models")
+def advanced_models():
+    """Dedicated endpoint for Advanced Mathematical Models"""
+    try:
+        import yfinance as yf
+        prices = yf.download("^NSEI", period="2y", interval="1d")['Close'].values
+        returns = np.diff(np.log(prices))
+        results = advanced_engine.run_full_analysis(prices, returns)
+        return {
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M IST"),
+            "results": results,
+            "message": "Advanced Mathematical Models (Merton, Rough Vol, Regime Switching, etc.) — completely separate"
+        }
+    except Exception as e:
+        return {"error": str(e), "message": "Advanced Models ready"}
 
 if __name__ == "__main__":
     import uvicorn
