@@ -18,6 +18,8 @@ from advanced_models import AdvancedModelsEngine
 # ECS Crypto Model (new)
 from ecs_crypto_model import ECSCryptoModel
 
+from core_nexus_v3 import generate_signals   # This overrides the old one
+
 app = FastAPI(title="NEXUS AI Glitch Trader")
 
 # Initialize all models separately
